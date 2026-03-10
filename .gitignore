@@ -1,0 +1,52 @@
+# OS and editor files
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
+
+# IDE settings
+.idea/
+.vscode/*
+!.vscode/settings.json
+!.vscode/extensions.json
+
+# Local environment and secrets
+.env
+.env.*
+!.env.example
+*.local.php
+configuration.local.php
+
+# Runtime logs and temp outputs
+error_log
+*.log
+php_errors.log
+*.stackdump
+*.tmp
+*.temp
+
+# Dynamic uploads (runtime data)
+/uploads/*
+!/uploads/.gitkeep
+/dev/uploads/*
+!/dev/uploads/.gitkeep
+
+# Generated folders
+**/temp_qr/
+**/cache/
+**/tmp/
+
+# Backup and archive artifacts
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.bak
+*.old
+
+# Hosting artifacts
+.ftpquota
+__.ftpquota
