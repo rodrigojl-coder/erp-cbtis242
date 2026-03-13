@@ -155,7 +155,35 @@ if (!function_exists('sisemss_import_calificaciones_from_upload')) {
                     imported_by_usuario_id = VALUES(imported_by_usuario_id),
                     imported_at = NOW()';
 
-        $stmt = $db->prepare($sql);
+        try {
+            $stmt = $db->prepare($sql);
+        } catch (Throwable $e) {
+            if (sisemss_is_connection_lost_exception($e)) {
+                $reconnected = sisemss_try_reconnect_from_global_config();
+                if ($reconnected !== null) {
+                    $db = $reconnected;
+                    try {
+                        $stmt = $db->prepare($sql);
+                    } catch (Throwable $retryError) {
+                        return [
+                            'ok' => false,
+                            'message' => 'No se pudo preparar insercion de staging tras reconectar: ' . $retryError->getMessage(),
+                        ];
+                    }
+                } else {
+                    return [
+                        'ok' => false,
+                        'message' => 'Se perdio la conexion con MySQL y no fue posible reconectar para continuar la importacion.',
+                    ];
+                }
+            } else {
+                return [
+                    'ok' => false,
+                    'message' => 'No se pudo preparar insercion de staging: ' . $e->getMessage(),
+                ];
+            }
+        }
+
         if (!$stmt) {
             return [
                 'ok' => false,
@@ -281,10 +309,20 @@ if (!function_exists('sisemss_import_calificaciones_from_upload')) {
                     $importedBy
                 );
 
-                if (!$stmt->execute()) {
+                try {
+                    $stmt->execute();
+                } catch (Throwable $e) {
+                    if (sisemss_is_connection_lost_exception($e)) {
+                        throw new RuntimeException(
+                            'Se perdio la conexion con MySQL durante la importacion. Intenta de nuevo y revisa wait_timeout/max_allowed_packet.',
+                            0,
+                            $e
+                        );
+                    }
+
                     $skipped++;
                     if (count($warnings) < 20) {
-                        $warnings[] = 'Fila ' . ($i + 1) . ': error al guardar (' . $stmt->error . ').';
+                        $warnings[] = 'Fila ' . ($i + 1) . ': error al guardar (' . $e->getMessage() . ').';
                     }
                     continue;
                 }
@@ -294,8 +332,18 @@ if (!function_exists('sisemss_import_calificaciones_from_upload')) {
 
             $db->commit();
         } catch (Throwable $e) {
-            $db->rollback();
-            $stmt->close();
+            try {
+                $db->rollback();
+            } catch (Throwable $rollbackError) {
+                // Si la conexion ya no esta disponible, rollback puede fallar y solo se reporta el error principal.
+            }
+
+            try {
+                $stmt->close();
+            } catch (Throwable $closeError) {
+                // Evita fatal al cerrar un statement sobre conexion caida.
+            }
+
             return [
                 'ok' => false,
                 'message' => 'La importacion fallo y se revirtio: ' . $e->getMessage(),
@@ -322,6 +370,54 @@ if (!function_exists('sisemss_import_calificaciones_from_upload')) {
                 'warnings' => count($warnings),
             ],
         ];
+    }
+}
+
+if (!function_exists('sisemss_is_connection_lost_exception')) {
+    function sisemss_is_connection_lost_exception(Throwable $e): bool
+    {
+        $code = (int)$e->getCode();
+        if (in_array($code, [2006, 2013, 2055], true)) {
+            return true;
+        }
+
+        $message = strtolower($e->getMessage());
+        return str_contains($message, 'server has gone away')
+            || str_contains($message, 'lost connection to mysql server')
+            || str_contains($message, 'gone away');
+    }
+}
+
+if (!function_exists('sisemss_try_reconnect_from_global_config')) {
+    function sisemss_try_reconnect_from_global_config(): ?mysqli
+    {
+        global $servername, $username_db, $password_db, $dbname;
+
+        $host = trim((string)($servername ?? ''));
+        $user = trim((string)($username_db ?? ''));
+        $database = trim((string)($dbname ?? ''));
+        $password = (string)($password_db ?? '');
+
+        if ($host === '' || $user === '' || $database === '') {
+            return null;
+        }
+
+        try {
+            $reconnected = new mysqli($host, $user, $password, $database);
+        } catch (Throwable $e) {
+            return null;
+        }
+
+        if ($reconnected->connect_error) {
+            return null;
+        }
+
+        if (!$reconnected->set_charset('utf8mb4')) {
+            $reconnected->close();
+            return null;
+        }
+
+        return $reconnected;
     }
 }
 

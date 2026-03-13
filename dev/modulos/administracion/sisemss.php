@@ -4,6 +4,7 @@ declare(strict_types=1);
 require_once __DIR__ . '/../../conexion.php';
 require_once __DIR__ . '/../../app/Core/Auth.php';
 require_once __DIR__ . '/../../app/Core/AppLayout.php';
+require_once __DIR__ . '/../../app/Core/Periodo.php';
 require_once __DIR__ . '/../../app/Core/SisemssImport.php';
 
 auth_require_login('/dev');
@@ -58,6 +59,34 @@ if (!$operationsEnabled && $errMessage === null) {
     $errMessage = 'Faltan estructuras para SISEMSS en la base actual: ' . implode(', ', $missingStructures) . '. Ejecuta dev/database/005_sisemss_staging.sql';
 }
 
+$syncRequiredTables = ['alumnos', 'inscripciones'];
+$syncMissingTables = [];
+foreach ($syncRequiredTables as $name) {
+    $escapedName = $link->real_escape_string($name);
+    $result = $link->query("SHOW TABLES LIKE '{$escapedName}'");
+    if (!$result || (int)$result->num_rows === 0) {
+        $syncMissingTables[] = $name;
+    }
+}
+$syncEnabled = ($syncMissingTables === []);
+
+$initGlobalLockCount = 0;
+$initGlobalLock = false;
+if ($syncEnabled) {
+    $initLockResult = $link->query(
+        'SELECT COUNT(*) AS total
+         FROM inscripciones
+         WHERE comentario LIKE "Inicializado desde SISEMSS%"'
+    );
+    if ($initLockResult) {
+        $initLockRow = $initLockResult->fetch_assoc();
+        if (is_array($initLockRow)) {
+            $initGlobalLockCount = (int)($initLockRow['total'] ?? 0);
+            $initGlobalLock = ($initGlobalLockCount > 0);
+        }
+    }
+}
+
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && $operationsEnabled) {
     $action = trim((string)($_POST['action'] ?? ''));
 
@@ -80,18 +109,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $operationsEnabled) {
             exit;
         }
 
-        $result = sisemss_import_calificaciones_from_upload(
-            $link,
-            [
-                'tmp_name' => $targetPath,
-                'name' => $safeFileName,
-                'error' => UPLOAD_ERR_OK,
-            ],
-            (int)($currentUser['id'] ?? 0),
-            $truncateBeforeImport,
-            $forcePeriodo === '' ? null : $forcePeriodo,
-            true
-        );
+        try {
+            $result = sisemss_import_calificaciones_from_upload(
+                $link,
+                [
+                    'tmp_name' => $targetPath,
+                    'name' => $safeFileName,
+                    'error' => UPLOAD_ERR_OK,
+                ],
+                (int)($currentUser['id'] ?? 0),
+                $truncateBeforeImport,
+                $forcePeriodo === '' ? null : $forcePeriodo,
+                true
+            );
+        } catch (Throwable $e) {
+            error_log('[SISEMSS] Importacion local fallo: ' . $e->getMessage());
+            header('Location: ' . $redirectPath . '?err=' . urlencode('La importacion local fallo por un error inesperado. Revisa el log del servidor.'));
+            exit;
+        }
 
         if (!empty($result['warnings']) && is_array($result['warnings'])) {
             $_SESSION['dev_sisemss_import_warnings'] = $result['warnings'];
@@ -110,13 +145,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $operationsEnabled) {
         $forcePeriodo = trim((string)($_POST['periodo_forzado'] ?? ''));
         $truncateBeforeImport = isset($_POST['limpiar_staging']) && (string)$_POST['limpiar_staging'] === '1';
 
-        $result = sisemss_import_calificaciones_from_upload(
-            $link,
-            $_FILES['archivo_sisemss'] ?? [],
-            (int)($currentUser['id'] ?? 0),
-            $truncateBeforeImport,
-            $forcePeriodo === '' ? null : $forcePeriodo
-        );
+        try {
+            $result = sisemss_import_calificaciones_from_upload(
+                $link,
+                $_FILES['archivo_sisemss'] ?? [],
+                (int)($currentUser['id'] ?? 0),
+                $truncateBeforeImport,
+                $forcePeriodo === '' ? null : $forcePeriodo
+            );
+        } catch (Throwable $e) {
+            error_log('[SISEMSS] Importacion desde upload fallo: ' . $e->getMessage());
+            header('Location: ' . $redirectPath . '?err=' . urlencode('La importacion fallo por un error inesperado. Revisa el log del servidor.'));
+            exit;
+        }
 
         if (!empty($result['warnings']) && is_array($result['warnings'])) {
             $_SESSION['dev_sisemss_import_warnings'] = $result['warnings'];
@@ -128,6 +169,397 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && $operationsEnabled) {
         }
 
         header('Location: ' . $redirectPath . '?ok=' . urlencode((string)$result['message']));
+        exit;
+    }
+
+    if ($action === 'inicializar_alumnos_inscripciones') {
+        if (!$syncEnabled) {
+            header('Location: ' . $redirectPath . '?err=' . urlencode('No se puede inicializar alumnos: faltan tablas requeridas (' . implode(', ', $syncMissingTables) . ')'));
+            exit;
+        }
+
+        $periodoInicializacion = trim((string)($_POST['periodo_inicializacion'] ?? ''));
+        $actualizarPersonasExistentes = isset($_POST['actualizar_personas_existentes'])
+            && (string)$_POST['actualizar_personas_existentes'] === '1';
+        $permitirReinicializacion = isset($_POST['permitir_reinicializacion'])
+            && (string)$_POST['permitir_reinicializacion'] === '1';
+
+        if ($initGlobalLock && !$permitirReinicializacion) {
+            header('Location: ' . $redirectPath . '?err=' . urlencode('La inicializacion masiva ya fue ejecutada previamente. Se detectaron ' . $initGlobalLockCount . ' inscripciones marcadas desde SISEMSS. Activa la opcion de permitir reinicializacion si deseas ejecutar nuevamente.'));
+            exit;
+        }
+
+        $fuenteSql =
+            'SELECT
+                TRIM(v.no_control) AS no_control,
+                v.grupo_id_local,
+                MAX(NULLIF(TRIM(sc.curp), "")) AS curp,
+                MAX(NULLIF(TRIM(sc.nombre), "")) AS nombre,
+                MAX(NULLIF(TRIM(sc.apellido_paterno), "")) AS apellido_paterno,
+                MAX(NULLIF(TRIM(sc.apellido_materno), "")) AS apellido_materno,
+                MIN(pe.fecha_inicio) AS fecha_inicio_periodo
+             FROM vw_sisemss_calificaciones_resueltas v
+             INNER JOIN sisemss_calificaciones sc ON sc.id = v.sisemss_id
+             INNER JOIN grupos g ON g.id = v.grupo_id_local
+             INNER JOIN periodos_escolares pe ON pe.id = g.periodo_id
+             WHERE v.tiene_equivalencia_grupo = 1
+               AND v.grupo_id_local IS NOT NULL
+               AND TRIM(COALESCE(v.no_control, "")) <> ""';
+
+        if ($periodoInicializacion !== '') {
+            $fuenteSql .= ' AND v.periodo = ?';
+        }
+
+        $fuenteSql .= ' GROUP BY TRIM(v.no_control), v.grupo_id_local ORDER BY no_control ASC';
+
+        $stmtFuente = $link->prepare($fuenteSql);
+        if (!$stmtFuente) {
+            header('Location: ' . $redirectPath . '?err=' . urlencode('No se pudo preparar lectura de alumnos desde staging'));
+            exit;
+        }
+
+        if ($periodoInicializacion !== '') {
+            $stmtFuente->bind_param('s', $periodoInicializacion);
+        }
+
+        if (!$stmtFuente->execute()) {
+            $stmtFuente->close();
+            header('Location: ' . $redirectPath . '?err=' . urlencode('No se pudo leer el staging para inicializar alumnos'));
+            exit;
+        }
+
+        $fuenteResult = $stmtFuente->get_result();
+        $fuenteRows = [];
+        if ($fuenteResult) {
+            while ($row = $fuenteResult->fetch_assoc()) {
+                if (is_array($row)) {
+                    $fuenteRows[] = $row;
+                }
+            }
+        }
+        $stmtFuente->close();
+
+        if ($fuenteRows === []) {
+            $scopeLabel = ($periodoInicializacion !== '')
+                ? (' para el periodo ' . $periodoInicializacion)
+                : '';
+            header('Location: ' . $redirectPath . '?err=' . urlencode('No hay alumnos con no_control y grupo equivalente activo' . $scopeLabel));
+            exit;
+        }
+
+        $alumnosCreados = 0;
+        $alumnosExistentes = 0;
+        $personasActualizadas = 0;
+        $inscripcionesCreadas = 0;
+        $inscripcionesActualizadas = 0;
+        $inscripcionesSinCambio = 0;
+
+        $stmtBuscarAlumno = null;
+        $stmtCrearPersona = null;
+        $stmtActualizarPersona = null;
+        $stmtCrearAlumno = null;
+        $stmtGuardarInscripcion = null;
+
+        try {
+            $link->begin_transaction();
+
+            $stmtBuscarAlumno = $link->prepare(
+                'SELECT
+                    a.id AS alumno_id,
+                    a.persona_id,
+                    p.curp,
+                    p.nombre,
+                    p.apellido_paterno,
+                    p.apellido_materno
+                 FROM alumnos a
+                 INNER JOIN personas p ON p.id = a.persona_id
+                 WHERE a.no_control = ?
+                 LIMIT 1'
+            );
+            if (!$stmtBuscarAlumno) {
+                throw new RuntimeException('No se pudo preparar busqueda de alumno por no_control');
+            }
+
+            $stmtCrearPersona = $link->prepare(
+                'INSERT INTO personas (curp, nombre, apellido_paterno, apellido_materno, nombre_completo_capturado)
+                 VALUES (?, ?, ?, ?, ?)'
+            );
+            if (!$stmtCrearPersona) {
+                throw new RuntimeException('No se pudo preparar alta de persona para alumno');
+            }
+
+            $stmtActualizarPersona = $link->prepare(
+                'UPDATE personas
+                 SET curp = ?, nombre = ?, apellido_paterno = ?, apellido_materno = ?, nombre_completo_capturado = ?
+                 WHERE id = ?'
+            );
+            if (!$stmtActualizarPersona) {
+                throw new RuntimeException('No se pudo preparar actualizacion de datos de persona');
+            }
+
+            $stmtCrearAlumno = $link->prepare(
+                'INSERT INTO alumnos (persona_id, no_control, fecha_ingreso, estatus_actual, activo)
+                 VALUES (?, ?, ?, "ACTIVO", 1)'
+            );
+            if (!$stmtCrearAlumno) {
+                throw new RuntimeException('No se pudo preparar alta de alumno');
+            }
+
+            $stmtGuardarInscripcion = $link->prepare(
+                'INSERT INTO inscripciones (alumno_id, grupo_id, fecha_inscripcion, estatus, comentario)
+                 VALUES (?, ?, ?, "INSCRITO", ?)
+                 ON DUPLICATE KEY UPDATE
+                    estatus = VALUES(estatus),
+                    comentario = VALUES(comentario),
+                    updated_at = CURRENT_TIMESTAMP'
+            );
+            if (!$stmtGuardarInscripcion) {
+                throw new RuntimeException('No se pudo preparar guardado de inscripcion');
+            }
+
+            foreach ($fuenteRows as $fuente) {
+                $noControl = trim((string)($fuente['no_control'] ?? ''));
+                $grupoIdLocal = (int)($fuente['grupo_id_local'] ?? 0);
+                if ($noControl === '' || $grupoIdLocal <= 0) {
+                    continue;
+                }
+
+                $curp = strtoupper(trim((string)($fuente['curp'] ?? '')));
+                $nombre = trim((string)($fuente['nombre'] ?? ''));
+                $apellidoPaterno = trim((string)($fuente['apellido_paterno'] ?? ''));
+                $apellidoMaterno = trim((string)($fuente['apellido_materno'] ?? ''));
+                if ($nombre === '') {
+                    $nombre = 'ALUMNO';
+                }
+
+                $fechaIngreso = trim((string)($fuente['fecha_inicio_periodo'] ?? ''));
+                if ($fechaIngreso === '') {
+                    $fechaIngreso = date('Y-m-d');
+                }
+
+                $stmtBuscarAlumno->bind_param('s', $noControl);
+                if (!$stmtBuscarAlumno->execute()) {
+                    throw new RuntimeException('No se pudo consultar alumno existente por no_control ' . $noControl);
+                }
+                $alumnoResult = $stmtBuscarAlumno->get_result();
+                $alumnoRow = $alumnoResult ? $alumnoResult->fetch_assoc() : null;
+
+                $alumnoId = 0;
+                if (is_array($alumnoRow)) {
+                    $alumnoId = (int)($alumnoRow['alumno_id'] ?? 0);
+                    $personaId = (int)($alumnoRow['persona_id'] ?? 0);
+                    $alumnosExistentes++;
+
+                    if ($actualizarPersonasExistentes && $personaId > 0) {
+                        $curpActual = strtoupper(trim((string)($alumnoRow['curp'] ?? '')));
+                        $nombreActual = trim((string)($alumnoRow['nombre'] ?? ''));
+                        $apPatActual = trim((string)($alumnoRow['apellido_paterno'] ?? ''));
+                        $apMatActual = trim((string)($alumnoRow['apellido_materno'] ?? ''));
+
+                        $nuevoCurp = ($curpActual !== '') ? $curpActual : (($curp !== '') ? $curp : null);
+                        $nuevoNombre = ($nombre !== '') ? $nombre : (($nombreActual !== '') ? $nombreActual : 'ALUMNO');
+                        $nuevoApPat = ($apellidoPaterno !== '') ? $apellidoPaterno : (($apPatActual !== '') ? $apPatActual : null);
+                        $nuevoApMat = ($apellidoMaterno !== '') ? $apellidoMaterno : (($apMatActual !== '') ? $apMatActual : null);
+
+                        $nombreCompleto = trim(implode(' ', array_filter([
+                            $nuevoNombre,
+                            $nuevoApPat,
+                            $nuevoApMat,
+                        ])));
+                        if ($nombreCompleto === '') {
+                            $nombreCompleto = $nuevoNombre;
+                        }
+
+                        $curpActualComparable = ($curpActual === '') ? null : $curpActual;
+                        $nuevoCurpComparable = ($nuevoCurp === null) ? null : (string)$nuevoCurp;
+
+                        $debeActualizarPersona =
+                            $nuevoCurpComparable !== $curpActualComparable
+                            || $nuevoNombre !== $nombreActual
+                            || (($nuevoApPat ?? '') !== $apPatActual)
+                            || (($nuevoApMat ?? '') !== $apMatActual);
+
+                        if ($debeActualizarPersona) {
+                            $stmtActualizarPersona->bind_param(
+                                'sssssi',
+                                $nuevoCurp,
+                                $nuevoNombre,
+                                $nuevoApPat,
+                                $nuevoApMat,
+                                $nombreCompleto,
+                                $personaId
+                            );
+
+                            if (!$stmtActualizarPersona->execute()) {
+                                if ((int)$stmtActualizarPersona->errno === 1062 && $nuevoCurp !== null) {
+                                    $nuevoCurp = null;
+                                    $stmtActualizarPersona->bind_param(
+                                        'sssssi',
+                                        $nuevoCurp,
+                                        $nuevoNombre,
+                                        $nuevoApPat,
+                                        $nuevoApMat,
+                                        $nombreCompleto,
+                                        $personaId
+                                    );
+                                    if (!$stmtActualizarPersona->execute()) {
+                                        throw new RuntimeException('No se pudo actualizar persona de alumno existente para no_control ' . $noControl);
+                                    }
+                                } else {
+                                    throw new RuntimeException('No se pudo actualizar persona de alumno existente para no_control ' . $noControl);
+                                }
+                            }
+
+                            $personasActualizadas++;
+                        }
+                    }
+                } else {
+                    $curpPersona = ($curp !== '') ? $curp : null;
+                    $apellidoPaternoPersona = ($apellidoPaterno !== '') ? $apellidoPaterno : null;
+                    $apellidoMaternoPersona = ($apellidoMaterno !== '') ? $apellidoMaterno : null;
+                    $nombreCompletoPersona = trim(implode(' ', array_filter([
+                        $nombre,
+                        $apellidoPaternoPersona,
+                        $apellidoMaternoPersona,
+                    ])));
+                    if ($nombreCompletoPersona === '') {
+                        $nombreCompletoPersona = $nombre;
+                    }
+
+                    $stmtCrearPersona->bind_param(
+                        'sssss',
+                        $curpPersona,
+                        $nombre,
+                        $apellidoPaternoPersona,
+                        $apellidoMaternoPersona,
+                        $nombreCompletoPersona
+                    );
+
+                    if (!$stmtCrearPersona->execute()) {
+                        if ((int)$stmtCrearPersona->errno === 1062 && $curpPersona !== null) {
+                            $curpPersona = null;
+                            $stmtCrearPersona->bind_param(
+                                'sssss',
+                                $curpPersona,
+                                $nombre,
+                                $apellidoPaternoPersona,
+                                $apellidoMaternoPersona,
+                                $nombreCompletoPersona
+                            );
+                            if (!$stmtCrearPersona->execute()) {
+                                throw new RuntimeException('No se pudo crear persona para no_control ' . $noControl);
+                            }
+                        } else {
+                            throw new RuntimeException('No se pudo crear persona para no_control ' . $noControl);
+                        }
+                    }
+
+                    $personaIdCreada = (int)$link->insert_id;
+                    if ($personaIdCreada <= 0) {
+                        throw new RuntimeException('No se obtuvo persona_id para no_control ' . $noControl);
+                    }
+
+                    $stmtCrearAlumno->bind_param('iss', $personaIdCreada, $noControl, $fechaIngreso);
+                    if (!$stmtCrearAlumno->execute()) {
+                        if ((int)$stmtCrearAlumno->errno === 1062) {
+                            $stmtBuscarAlumno->bind_param('s', $noControl);
+                            if (!$stmtBuscarAlumno->execute()) {
+                                throw new RuntimeException('No se pudo recuperar alumno duplicado para no_control ' . $noControl);
+                            }
+                            $duplicadoResult = $stmtBuscarAlumno->get_result();
+                            $duplicadoRow = $duplicadoResult ? $duplicadoResult->fetch_assoc() : null;
+                            if (!is_array($duplicadoRow)) {
+                                throw new RuntimeException('No se pudo recuperar alumno ya existente para no_control ' . $noControl);
+                            }
+                            $alumnoId = (int)($duplicadoRow['alumno_id'] ?? 0);
+                            $alumnosExistentes++;
+                        } else {
+                            throw new RuntimeException('No se pudo crear alumno para no_control ' . $noControl);
+                        }
+                    } else {
+                        $alumnoId = (int)$link->insert_id;
+                        $alumnosCreados++;
+                    }
+                }
+
+                if ($alumnoId <= 0) {
+                    throw new RuntimeException('No se pudo resolver alumno_id para no_control ' . $noControl);
+                }
+
+                $comentario = ($periodoInicializacion !== '')
+                    ? ('Inicializado desde SISEMSS (' . $periodoInicializacion . ')')
+                    : 'Inicializado desde SISEMSS';
+
+                $stmtGuardarInscripcion->bind_param('iiss', $alumnoId, $grupoIdLocal, $fechaIngreso, $comentario);
+                if (!$stmtGuardarInscripcion->execute()) {
+                    throw new RuntimeException('No se pudo guardar inscripcion para no_control ' . $noControl);
+                }
+
+                $inscripcionAfectada = (int)$stmtGuardarInscripcion->affected_rows;
+                if ($inscripcionAfectada === 1) {
+                    $inscripcionesCreadas++;
+                } elseif ($inscripcionAfectada === 2) {
+                    $inscripcionesActualizadas++;
+                } else {
+                    $inscripcionesSinCambio++;
+                }
+            }
+
+            $link->commit();
+        } catch (Throwable $e) {
+            try {
+                $link->rollback();
+            } catch (Throwable $ignored) {
+            }
+
+            if ($stmtBuscarAlumno instanceof mysqli_stmt) {
+                $stmtBuscarAlumno->close();
+            }
+            if ($stmtCrearPersona instanceof mysqli_stmt) {
+                $stmtCrearPersona->close();
+            }
+            if ($stmtActualizarPersona instanceof mysqli_stmt) {
+                $stmtActualizarPersona->close();
+            }
+            if ($stmtCrearAlumno instanceof mysqli_stmt) {
+                $stmtCrearAlumno->close();
+            }
+            if ($stmtGuardarInscripcion instanceof mysqli_stmt) {
+                $stmtGuardarInscripcion->close();
+            }
+
+            header('Location: ' . $redirectPath . '?err=' . urlencode('No se pudo inicializar alumnos/inscripciones: ' . $e->getMessage()));
+            exit;
+        }
+
+        if ($stmtBuscarAlumno instanceof mysqli_stmt) {
+            $stmtBuscarAlumno->close();
+        }
+        if ($stmtCrearPersona instanceof mysqli_stmt) {
+            $stmtCrearPersona->close();
+        }
+        if ($stmtActualizarPersona instanceof mysqli_stmt) {
+            $stmtActualizarPersona->close();
+        }
+        if ($stmtCrearAlumno instanceof mysqli_stmt) {
+            $stmtCrearAlumno->close();
+        }
+        if ($stmtGuardarInscripcion instanceof mysqli_stmt) {
+            $stmtGuardarInscripcion->close();
+        }
+
+        $scope = ($periodoInicializacion !== '') ? ('Periodo ' . $periodoInicializacion . '. ') : '';
+        $message = $scope
+            . 'Inicializacion completada. '
+            . 'Alumnos creados: ' . $alumnosCreados
+            . ', alumnos existentes: ' . $alumnosExistentes
+            . ', personas actualizadas: ' . $personasActualizadas
+            . ', inscripciones creadas: ' . $inscripcionesCreadas
+            . ', inscripciones actualizadas: ' . $inscripcionesActualizadas
+            . ', inscripciones sin cambio: ' . $inscripcionesSinCambio
+            . '.';
+
+        header('Location: ' . $redirectPath . '?ok=' . urlencode($message));
         exit;
     }
 
@@ -229,7 +661,13 @@ $carrerasLocales = [];
 $equivalencias = [];
 $previewRows = [];
 $localUploadFiles = [];
+$initStats = [
+    'alumnos_distintos' => 0,
+    'relaciones_grupo' => 0,
+];
 
+$periodoParamPresent = array_key_exists('periodo', $_GET);
+$periodoVigenteClave = periodo_clave_vigente($link);
 $filterPeriodo = trim((string)($_GET['periodo'] ?? ''));
 $filterCarreraLocalId = (int)($_GET['carrera_local_id'] ?? 0);
 $filterSemestreLocal = (int)($_GET['semestre_local'] ?? 0);
@@ -274,6 +712,31 @@ if ($operationsEnabled) {
         }
     }
 
+    $initStatsResult = $link->query(
+        'SELECT
+            COUNT(*) AS relaciones_grupo,
+            COUNT(DISTINCT q.no_control) AS alumnos_distintos
+         FROM (
+            SELECT
+                TRIM(v.no_control) AS no_control,
+                v.grupo_id_local
+            FROM vw_sisemss_calificaciones_resueltas v
+            WHERE v.tiene_equivalencia_grupo = 1
+              AND v.grupo_id_local IS NOT NULL
+              AND TRIM(COALESCE(v.no_control, "")) <> ""
+            GROUP BY TRIM(v.no_control), v.grupo_id_local
+         ) q'
+    );
+    if ($initStatsResult) {
+        $row = $initStatsResult->fetch_assoc();
+        if (is_array($row)) {
+            $initStats = [
+                'alumnos_distintos' => (int)($row['alumnos_distintos'] ?? 0),
+                'relaciones_grupo' => (int)($row['relaciones_grupo'] ?? 0),
+            ];
+        }
+    }
+
     $carrerasSisemssResult = $link->query('SELECT DISTINCT carrera_sisemss FROM sisemss_calificaciones ORDER BY carrera_sisemss ASC');
     if ($carrerasSisemssResult) {
         while ($row = $carrerasSisemssResult->fetch_assoc()) {
@@ -312,6 +775,14 @@ if ($operationsEnabled) {
                 $periodosSisemss[] = $value;
             }
         }
+    }
+
+    $periodoSisemssVigente = periodo_match_option_from_list($periodosSisemss, $periodoVigenteClave);
+    if (!$periodoParamPresent) {
+        $filterPeriodo = $periodoSisemssVigente;
+    }
+    if ($filterPeriodo !== '' && !in_array($filterPeriodo, $periodosSisemss, true)) {
+        $filterPeriodo = '';
     }
 
     $carrerasLocalesResult = $link->query('SELECT id, clave, nombre FROM carreras ORDER BY nombre ASC LIMIT 500');
@@ -702,6 +1173,77 @@ ob_start();
                             <a class="btn btn-outline-brand" href="<?php echo htmlspecialchars($redirectPath); ?>">Limpiar</a>
                         </div>
                     </form>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <div class="row g-3 mb-3">
+        <div class="col-12 reveal">
+            <div class="card card-institucional">
+                <div class="card-header">Inicializar alumnos e inscripciones desde staging SISEMSS</div>
+                <div class="card-body">
+                    <?php if (!$syncEnabled): ?>
+                        <div class="alert alert-warning mb-0" role="alert">
+                            No se puede ejecutar la inicializacion porque faltan tablas requeridas: <?php echo htmlspecialchars(implode(', ', $syncMissingTables)); ?>.
+                        </div>
+                    <?php else: ?>
+                        <p class="mb-2">
+                            Esta accion crea alumnos faltantes (personas + alumnos) y genera inscripciones por cada grupo equivalente detectado.
+                            Es idempotente: si ya existe el alumno/no_control o la inscripcion alumno-grupo, no duplica.
+                        </p>
+
+                        <?php if ($initGlobalLock): ?>
+                            <div class="alert alert-warning" role="alert">
+                                Candado activo de seguridad: ya existen <?php echo $initGlobalLockCount; ?> inscripciones marcadas como inicializadas desde SISEMSS.
+                                Por defecto se bloquea una nueva corrida masiva.
+                            </div>
+                        <?php endif; ?>
+
+                        <p class="mb-3 text-muted">
+                            Alumnos distintos detectados: <strong><?php echo $initStats['alumnos_distintos']; ?></strong>
+                            | Relaciones alumno-grupo candidatas: <strong><?php echo $initStats['relaciones_grupo']; ?></strong>
+                        </p>
+
+                        <form class="row g-2" method="POST" onsubmit="return confirm('Se inicializaran alumnos e inscripciones desde staging SISEMSS. Deseas continuar?');">
+                            <input type="hidden" name="action" value="inicializar_alumnos_inscripciones">
+                            <div class="col-12 col-md-6">
+                                <label class="form-label">Periodo SISEMSS (opcional)</label>
+                                <select class="form-select" name="periodo_inicializacion">
+                                    <option value="">Todos los periodos</option>
+                                    <?php foreach ($periodosSisemss as $periodo): ?>
+                                        <option value="<?php echo htmlspecialchars($periodo); ?>" <?php echo ($periodoSisemssVigente === $periodo) ? 'selected' : ''; ?>><?php echo htmlspecialchars($periodo); ?></option>
+                                    <?php endforeach; ?>
+                                </select>
+                                <small class="text-muted">Recomendado: ejecutar por periodo para mayor control de inicializacion.</small>
+                            </div>
+                            <div class="col-12 col-md-6 d-flex align-items-end">
+                                <div class="d-flex flex-column gap-2 mb-2">
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="actualizar_personas_existentes" id="actualizar_personas_existentes" value="1">
+                                        <label class="form-check-label" for="actualizar_personas_existentes">
+                                            Actualizar datos de persona en alumnos existentes (nombre/curp desde staging)
+                                        </label>
+                                    </div>
+                                    <div class="form-check">
+                                        <input class="form-check-input" type="checkbox" name="permitir_reinicializacion" id="permitir_reinicializacion" value="1">
+                                        <label class="form-check-label" for="permitir_reinicializacion">
+                                            Permitir reinicializacion aunque ya exista una corrida previa
+                                        </label>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="col-12">
+                                <button
+                                    class="btn btn-outline-brand w-100"
+                                    type="submit"
+                                    <?php echo ($initStats['relaciones_grupo'] <= 0) ? 'disabled' : ''; ?>
+                                >
+                                    Inicializar alumnos e inscripciones
+                                </button>
+                            </div>
+                        </form>
+                    <?php endif; ?>
                 </div>
             </div>
         </div>

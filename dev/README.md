@@ -10,6 +10,13 @@ Se agregaron scripts SQL en `dev/database/`:
 2. `002_seed_rbac.sql`: roles y permisos iniciales.
 3. `003_seed_admin.sql`: crea usuario `admin` inicial.
 4. `004_guardrails_admin.sql`: triggers para asegurar que siempre exista al menos un ADMIN activo.
+5. `005_sisemss_staging.sql`: staging de importacion para SISEMSS.
+6. `006_membretadas.sql`: catalogo institucional de membretadas.
+7. `007_vinculacion_phase1.sql`: dominio base de Vinculacion para SS/PP (dependencias, expedientes, reglas y control documental).
+8. `008_vinculacion_migrar_dependencias_legacy.sql`: migracion opcional desde tablas legacy `dependencias` y `encargadosxdependencia`.
+9. `009_vinculacion_plantel_periodos.sql`: habilita periodos SS/PP por tramite y datos institucionales de escuela en Administracion.
+10. `010_vinculacion_firmantes.sql`: habilita seleccion de firmante por dependencia en Vinculacion.
+11. `011_migrar_alumnos_domicilios_legacy.sql`: migracion opcional para enriquecer alumnos existentes con datos de `alumnos_nuevo` + `domicilios` del legacy.
 
 ## Roles iniciales
 
@@ -17,6 +24,7 @@ Se agregaron scripts SQL en `dev/database/`:
 - `DOCENTE`: grupos, incidencias y captura de calificaciones.
 - `CONTROL_ESCOLAR`: alumnos, docentes, periodos, grupos, inscripciones y operacion academica.
 - `ORIENTACION_EDUCATIVA`: seguimiento de alumnos e incidencias.
+- `VINCULACION`: gestion de dependencias, expedientes SS/PP y control documental.
 - `ALUMNO`: consulta de su propio portal e historial.
 
 ## Decisiones de diseno en `dev`
@@ -38,6 +46,7 @@ Se agregaron scripts SQL en `dev/database/`:
 - `NOMBRE_TUTOR/APATERNO_TUTOR/AMATERNO_TUTOR/CELULAR_TUTOR` -> `personas` + `tutores`
 - `CODIGO_POSTAL_TUTOR/ESTADO_TUTOR/MUNICIPIO_TUTOR/LOCALIDAD_TUTOR/COLONIA_TUTOR/CALLE_TUTOR` -> `domicilios` (vinculado a la `persona` del tutor)
 - Relacion padre-hijo -> `alumnos_tutores`
+- Para una migracion parcial segura, primero puede ejecutarse `011_migrar_alumnos_domicilios_legacy.sql`, que solo actualiza `personas` y `domicilios` del alumno usando match por `no_control`.
 - `escuela_nombre/cct/tipo_secundaria/promedio_general` del registro de ingreso -> `aspirantes` + `escuelas_procedencia`
 
 ### Mapeo directo del form de aspirantes
@@ -97,6 +106,22 @@ SOURCE dev/database/004_guardrails_admin.sql;
 5. Habilitar staging SISEMSS (import Excel + equivalencias):
 ```sql
 SOURCE dev/database/005_sisemss_staging.sql;
+```
+6. Habilitar catalogo de membretadas:
+```sql
+SOURCE dev/database/006_membretadas.sql;
+```
+7. Habilitar dominio base de Vinculacion (Fase 1):
+```sql
+SOURCE dev/database/007_vinculacion_phase1.sql;
+```
+8. (Opcional) Migrar dependencias y encargados legacy al nuevo dominio:
+```sql
+SOURCE dev/database/008_vinculacion_migrar_dependencias_legacy.sql;
+```
+9. Habilitar configuracion de periodos SS/PP y datos de escuela en Vinculacion:
+```sql
+SOURCE dev/database/009_vinculacion_plantel_periodos.sql;
 ```
 
 Si usas consola MySQL en Windows, puedes abrir `mysql` en la raiz del proyecto y ejecutar:
@@ -229,6 +254,18 @@ Regla: cualquier nuevo modulo debe renderizarse con `render_app_layout()` para c
 - Core de consultas alumno: `dev/app/Core/AlumnoPortal.php`
 - El dashboard general (`dev/index.php`) redirige automaticamente al alumno a su panel.
 - En esta fase, las inasistencias se consultan desde `incidencias_aula` filtrando `tipos_incidencia.codigo = 'ASISTENCIA'`.
+
+## Panel del docente (operativo)
+
+- Modulo principal: `dev/modulos/docentes/index.php`.
+- Al iniciar sesion con rol `DOCENTE`, el home redirige directo al panel docente.
+- El pase de lista trabaja por **excepcion**:
+- Por defecto todos los alumnos se consideran `PRESENTE`.
+- Solo se registran incidencias de `FALTA`, `RETARDO` o `PERMISO`.
+- Se manejan hasta `4` sesiones por grupo en el mismo dia (bloques 1/4 a 4/4).
+- El panel tambien permite:
+- Registrar incidencias de aula manuales.
+- Ver panorama del grupo (mas reportes, mas faltas, bajo aprovechamiento).
 
 ## Organizacion de carpetas en modulos
 
